@@ -1,0 +1,13 @@
+.env
+.env.*
+*.jsonl
+*.jsonl.gz
+*-full-history.txt
+*.log
+/data/
+/runs/
+/output/
+/tmp/
+__pycache__/
+*.pyc
+/.venv/

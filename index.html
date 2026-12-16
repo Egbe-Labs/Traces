@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Traces</title>
+<style>
+  :root { color-scheme: dark; font: 16px system-ui; background: #111c24; color: #e7eff1; }
+  body { max-width: 1120px; margin: 3rem auto; padding: 0 1.25rem; }
+  header { border-bottom: 1px solid #354a58; padding-bottom: 1.75rem; }
+  h1 { font-size: 3.2rem; margin: 0; }
+  p, small { color: #b8cbd1; }
+  button, input { font: inherit; border-radius: .4rem; border: 1px solid #436372; padding: .55rem .75rem; }
+  button { background: #b4efdc; color: #102932; cursor: pointer; margin: .2rem; }
+  button:disabled { opacity: .6; cursor: wait; }
+  main { display: grid; grid-template-columns: 1fr 1fr; gap: 1.5rem; }
+  #timeline { height: 62vh; overflow: auto; padding-right: .5rem; }
+  input { width: 90%; margin-bottom: .75rem; }
+  article { background: #1d2b36; border: 1px solid #354a58; padding: .75rem 1rem; margin-bottom: .5rem; border-radius: .5rem; }
+  article.highlight { border-color: #b4efdc; }
+  article p { margin-bottom: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+  .story { list-style: none; padding-left: 1.4rem; }
+  .story li { position: relative; border-left: 2px solid #527783; padding: 0 0 .8rem 1rem; }
+  .story li::before { content: ''; position: absolute; left: -.38rem; top: .85rem;
+    width: .65rem; height: .65rem; border-radius: 50%; background: #b4efdc; }
+  .story li.outcome::before { background: #ffd697; }
+  a { color: #b4efdc; }
+  @media (max-width: 750px) { main { display: block; } }
+</style>
+<header>
+  <h1>Traces</h1>
+  <p id="summary">Loading execution history…</p>
+  <button id="investigate" type="button" disabled>Investigate with Savant</button>
+  <span id="investigation-state" role="status">Loading execution history…</span>
+  <button id="discover" hidden>Find RPG incident candidates</button>
+  <button id="replay" hidden>Replay from checkpoint</button>
+</header>
+<main>
+  <section>
+    <h2>Execution history</h2>
+    <input id="filter" type="search" aria-label="Filter events" placeholder="Filter by event, actor or text">
+    <div id="timeline"></div>
+  </section>
+  <section>
+    <h2>Findings</h2>
+    <p id="status" role="status">Run an investigation or replay the synthetic checkpoint.</p>
+    <div id="findings"></div>
+  </section>
+</main>
+<script>
+(() => {
+  const byId = id => document.getElementById(id);
+  const timeline = byId('timeline');
+  const findings = byId('findings');
+  const status = byId('status');
+  const filter = byId('filter');
+  let events = [];
+  let cards = new Map();
+  function element(tag, text) {
+    const node = document.createElement(tag);
+    node.textContent = text;
+    return node;
+  }
+  function card(title, detail) {
+    const node = element('article', '');
+    node.append(element('strong', title), element('p', detail));
+    return node;
+  }
+  function claimLabel(claim) {
+    if (claim.inference === true) return 'Inference';
+    if (claim.inference === false) return 'Recorded observation';
+    return 'Claim · classification unspecified';
+  }
+  function jumpToEvent(id) {
+    filter.value = '';
+    renderTimeline();
+    const source = cards.get(id);
+    if (source) {
+      source.classList.add('highlight');
+      source.scrollIntoView({block: 'center'});
+    }
+  }
+  function downloadReport(name, body) {
+    const url = URL.createObjectURL(new Blob([body], {type: 'text/markdown;charset=utf-8'}));
+    const link = element('a', '');
+    link.href = url;
+    link.download = name;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+  function showStory(candidate) {
+    findings.replaceChildren();
+    const selected = new Set(candidate.events);
+    const records = events.filter(event => selected.has(event.id));
+    const outcomes = new Set(candidate.outcomes);
+    const actors = new Set(records.map(event => event.actor).filter(actor => actor !== 'unattributed'));
+    const complete = records.length === selected.size && candidate.outcomes.every(id => selected.has(id));
+    status.textContent = `${records.length} source events · ${actors.size} attributed actors`;
+    const title = candidate.url ? new URL(candidate.url).pathname.slice(1) : 'Reported RPG outcome';
+    const caveat = 'Connections show the order in which records referenced this artifact. Causal links and GitHub status require independent evidence.';
+    findings.append(card(title, caveat),
+      card('Evidence checks', complete ? 'All event references resolve in this trace.' : 'Some event references are missing.'));
+    const graph = element('ol', '');
+    graph.className = 'story';
+    graph.setAttribute('aria-label', 'Chronological evidence graph');
+    for (const event of records) {
+      const item = element('li', '');
+      const reported = outcomes.has(event.id);
+      item.classList.toggle('outcome', reported);
+      const node = card(`${reported ? 'Reported outcome' : 'Artifact reference'} · ${event.actor}`,
+        [event.id, event.time, event.kind].filter(Boolean).join(' · '));
+      const source = element('button', 'Inspect source event');
+      source.onclick = () => jumpToEvent(event.id);
+      node.append(source);
+      item.append(node);
+      graph.append(item);
+    }
+    const exportButton = element('button', 'Download evidence report');
+    exportButton.onclick = () => downloadReport('traces-evidence.md', [
+      '# ' + title, '', candidate.url || '', '', caveat, '',
+      `Evidence references resolved: ${records.length}/${selected.size}. Attributed actors: ${actors.size}.`, '',
+      ...records.map(event => `- ${event.id} | ${event.time || 'unknown time'} | ${event.actor} | ${outcomes.has(event.id) ? 'reported outcome' : 'artifact reference'}`),
+    ].join('\n'));
+    const back = element('button', 'Back to candidates');
+    back.onclick = () => byId('discover').click();
+    findings.append(graph, exportButton, back);
+  }
+  function renderTimeline() {
+    const query = filter.value.trim().toLowerCase();
+    const fragment = document.createDocumentFragment();
+    cards = new Map();
+    for (const event of events) {
+      const title = [event.id, event.actor, event.kind].join(' · ');
+      if (!`${title} ${event.payload}`.toLowerCase().includes(query)) continue;
+      const node = card(title, event.payload);
+      cards.set(event.id, node);
+      fragment.append(node);
+    }
+    timeline.replaceChildren(fragment);
+  }
+  async function request(path, method = 'GET') {
+    const response = await fetch(path, {method});
+    const value = await response.json();
+    if (!response.ok) {
+      const error = new Error(value.error || `Request failed (HTTP ${response.status}).`);
+      error.status = response.status;
+      throw error;
+    }
+    return value;
+  }
+  function discoverLoadedEvents(records) {
+    const project = /rpg|role.playing/i;
+    const outcome = /\b(?:merged|reverted|resolved|rolled back|fixed|released)\b/i;
+    const artifact = /https:\/\/github\.com\/ai-village-agents\/[\w.-]+\/(?:pull\/\d+|commit\/[a-f0-9]{7,40})/gi;
+    const groups = new Map();
+    for (const event of records) {
+      for (const url of new Set(event.payload.match(artifact) || [])) {
+        if (!groups.has(url)) groups.set(url, []);
+        groups.get(url).push(event);
+      }
+    }
+    const candidates = [];
+    for (const [url, related] of groups) {
+      if (!project.test(url) && !related.some(event => project.test(event.payload))) continue;
+      const outcomes = related.filter(event => outcome.test(event.payload)).map(event => event.id);
+      if (outcomes.length) candidates.push({
+        url, outcomes, events: related.map(event => event.id),
+        actors: new Set(related.map(event => event.actor).filter(actor => actor !== 'unattributed')).size,
+      });
+    }
+    candidates.sort((a, b) => b.actors - a.actors || b.events.length - a.events.length || a.url.localeCompare(b.url));
+    if (candidates.length) return candidates.slice(0, 12);
+    return records.filter(event => project.test(event.payload) && outcome.test(event.payload))
+      .slice(0, 12).map(event => ({url: null, outcomes: [event.id], events: [event.id], actors: null}));
+  }
+  async function run(button, action) {
+    const controls = [byId('investigate'), byId('replay'), byId('discover')];
+    controls.forEach(control => control.disabled = true);
+    findings.replaceChildren();
+    const progress = button.textContent + '…';
+    status.textContent = progress;
+    byId('investigation-state').textContent = progress;
+    try { await action(); }
+    catch (error) { status.textContent = error.message; }
+    finally {
+      controls.forEach(control => control.disabled = false);
+      byId('investigation-state').textContent = status.textContent;
+    }
+  }
+  filter.addEventListener('input', renderTimeline);
+  byId('discover').onclick = event => run(event.currentTarget, async () => {
+    const candidates = discoverLoadedEvents(events);
+    status.textContent = candidates.length
+      ? 'Reported outcomes from the local trace. GitHub links have not been independently checked.'
+      : 'No RPG outcome candidates matched in this range.';
+    for (const candidate of candidates) {
+      const node = card(candidate.url || 'Reported RPG outcome',
+        candidate.actors ? candidate.actors + ' recorded actors referenced this artifact' : '');
+      if (candidate.url) {
+        const link = element('a', 'Open GitHub artifact');
+        link.href = candidate.url;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        node.append(link);
+      }
+      for (const id of candidate.events) {
+        const label = candidate.outcomes.includes(id) ? 'Reported outcome: ' : 'Related event: ';
+        const button = element('button', label + id);
+        button.onclick = () => jumpToEvent(id);
+        node.append(button);
+      }
+      const story = element('button', 'Open evidence graph');
+      story.onclick = () => showStory(candidate);
+      node.append(story);
+      findings.append(node);
+    }
+    status.scrollIntoView({block: 'nearest'});
+  });
+  byId('investigate').onclick = event => run(event.currentTarget, async () => {
+    const data = await request('/investigate', 'POST');
+    const {report} = data;
+    status.textContent = `${data.model} · ${data.events} events · ${data.usage?.prompt_tokens ?? 'unknown'} input tokens · ${data.seconds}s`;
+    findings.append(card('Outcome', report.outcome), card('First divergence', report.divergence));
+    findings.append(element('h3', 'Savant’s causal reconstruction'));
+    const graph = element('ol', '');
+    graph.className = 'story';
+    graph.setAttribute('aria-label', 'Ordered causal claims from Savant');
+    let verified = 0;
+    let total = 0;
+    for (const claim of report.claims) {
+      const item = element('li', '');
+      const node = card(claimLabel(claim), claim.statement);
+      for (const cite of claim.citations) {
+        total++;
+        if (!cite.verified) {
+          node.append(element('p', 'Unverified citation: ' + cite.id));
+          continue;
+        }
+        verified++;
+        const link = element('button', cite.id + ' · ' + cite.excerpt);
+        link.onclick = () => jumpToEvent(cite.id);
+        node.append(link);
+      }
+      item.append(node);
+      graph.append(item);
+    }
+    findings.append(graph, card('Uncertainty', report.uncertainty),
+      card('Citation validation', `${verified}/${total} excerpts match the source records. A matching excerpt alone cannot establish causality.`));
+    const exportButton = element('button', 'Download Savant report');
+    exportButton.onclick = () => downloadReport('traces-savant-report.md', [
+      '# Traces forensic report', '',
+      `Model: ${data.model} | Events: ${data.events} | Input tokens: ${data.usage?.prompt_tokens ?? 'unknown'}`, '',
+      '## Outcome', report.outcome, '', '## First divergence', report.divergence, '',
+      '## Ordered causal claims', '',
+      ...report.claims.flatMap((claim, index) => [
+        `### Claim ${index + 1} · ${claimLabel(claim)}`, claim.statement, '',
+        ...claim.citations.map(cite => `- ${cite.id} | ${cite.verified ? 'excerpt verified' : 'unverified'}`), '',
+      ]),
+      '## Uncertainty', report.uncertainty, '', `Verified excerpts: ${verified}/${total}.`,
+    ].join('\n'));
+    findings.append(exportButton);
+  });
+  byId('replay').onclick = event => run(event.currentTarget, async () => {
+    const result = await request('/replay', 'POST');
+    status.textContent = 'Checkpoint ' + result.checkpoint.id + ' · Intervention: load classifier policy version 2';
+    for (const [label, branch] of [['Original', result.original], ['No-edit control', result.control], ['Edited branch', result.branch]]) {
+      findings.append(card(label, branch.map(event => event.payload).join('\n')));
+    }
+  });
+  request('/events').then(data => {
+    events = data.events;
+    byId('summary').textContent = `${events.length.toLocaleString()} events · ${new Set(events.map(event => event.actor)).size} actors`;
+    byId('replay').hidden = !data.replay;
+    byId('discover').hidden = !events.some(event => event.id.startsWith('village-'));
+    renderTimeline();
+    byId('investigate').disabled = false;
+    byId('investigation-state').textContent = 'Ready';
+  }).catch(error => {
+    status.textContent = error.message;
+    byId('investigation-state').textContent = error.message;
+  });
+})();
+</script>
